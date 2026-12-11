@@ -29,6 +29,7 @@ setup(
         	'axis = js_control.axis:main',
         	'polar = js_control.polar:main',
         	'polar_serial = js_control.polar_serial:main',
+        	'joint_display = js_control.joint_display:main',
         ],
     },
 )

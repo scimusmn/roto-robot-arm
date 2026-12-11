@@ -19,14 +19,21 @@ TIMEOUT_SECONDS = 60
 GOHOME_DELAY = 5
 DROP_DELAY = 3
 
-ANGLE_LIMITS = (-1.74, 1.74) # theta
+ANGLE_LIMITS = (-1.9, 1.9) # theta
 # RADIUS_LIMITS = (300, 596)
-RADIUS_LIMITS = (300, 600)
+RADIUS_LIMITS = (290, 600)
 HEIGHT_LIMITS = (414, 900)
+
+ANGLE_LIMSCALE = 0.1
+RADIUS_LIMSCALE = 50
+HEIGHT_LIMSCALE = 50 
 
 
 GPIO_VACUUM = 3
 GPIO_VALVE = 4
+
+SHOULDER_OFFSET = -0.26329
+ELBOW_OFFSET = 0
 
 
 # r1 = 391.37
@@ -60,21 +67,37 @@ def solve_angles(u, v, dr, dz):
 	u += a2
 	if dr == 0 and dz == 0:
 		return [ 0, 0 ]
-	a = r1*math.sin(u)
-	A = r1*math.cos(u)
-	b = r2*math.sin(v-u)
-	B = r2*math.cos(v-u)
+		
+	u_cal = u + SHOULDER_OFFSET
+	v_cal = v + ELBOW_OFFSET
+	
+	
+	a = r1*math.sin(u_cal)
+	A = r1*math.cos(u_cal)
+	b = r2*math.sin(v_cal-u_cal)
+	B = r2*math.cos(v_cal-u_cal)
+	
+	det = a * B + A * b
 
 	# du = ((dr/B)-(dz/b)) / ((a/b)+(A/B))
-	if a*B + A*b == 0:
+	if abs(det) < 1e-6:
 		return solve_angles(u, v+0.01, dr, dz)
 
-	du = b*dr - B*dz
-	du /= a*B + A*b
+	du = (b*dr - B*dz) / det
+	#du /= a*B + A*b (taken care of by det)
+	dv = ((a+b) * dr+(A-B) * dz) / det
 
-	dv = (dr/B) - (A/B - 1)*du
-	# return [ du, dv ]
-	return [ angle_clamp(du), angle_clamp(dv) ]
+	#dv = (dr/B) - (A/B - 1)*du
+	
+	
+	max_delta = max(abs(du), abs(dv))
+	if max_delta > MAX_SPEED:
+	    scale = MAX_SPEED / max_delta
+	    du *= scale
+	    dv *= scale
+	    
+	return [ du, dv ]
+	#return [ angle_clamp(du), angle_clamp(dv) ]
 
 
 def solve_angles_offset(u, v, dr, dz):
@@ -305,6 +328,7 @@ class JsController(Node):
 		]
 
 		self.goHome = False
+		self.lockout = False
 
 		self.tgt1 = 0
 		self.tgt2 = 0
@@ -364,6 +388,7 @@ class JsController(Node):
 		def slowNear(v, x, lim, sgn, scale=10):
 			diff = sgn * (lim - x) / scale 
 			diff = clamp(diff, -1, 1)
+			print(diff)
 			return diff
 
 		def limitSlow(v, x, lim, scale=10):
@@ -375,7 +400,6 @@ class JsController(Node):
 		def testLimit(v, x, lim, scale=10):
 			lo, hi = lim
 			f = limitSlow(v, x, lim, scale)
-			# if x < lo and v < 0:
 			if x < lo:
 				return -f
 			elif x > hi:
@@ -393,10 +417,14 @@ class JsController(Node):
 			dtheta, 
 			self.robotState.theta, 
 			self.limits[0],
-			0.1
+			ANGLE_LIMSCALE
 		)
-		dr = -testLimit(-dr, self.robotState.r, self.limits[1])
-		dz = testLimit(dz, self.robotState.z, self.limits[2])
+		#print()
+		dr = -testLimit(-dr, self.robotState.r, self.limits[1], RADIUS_LIMSCALE)
+		#print()
+		dz = testLimit(dz, self.robotState.z, self.limits[2], HEIGHT_LIMSCALE)
+		#print()
+		#print()
 
 		# save velocities
 		self.dtheta = dtheta
@@ -467,6 +495,8 @@ class JsController(Node):
 		idleTime = time.time() - self.inputTimestamp
 		if self.goHome or idleTime > TIMEOUT_SECONDS:
 			return self.moveToPosition(0, 400, 500)
+		elif self.lockout:
+			return self.setVelocities(0, 0, 0)
 		else:
 			return self.setVelocities(dtheta, dr, dz)
 
@@ -573,8 +603,10 @@ class JsController(Node):
 				self.inputTimestamp = time.time()
 
 			if tgt1pressed or tgt2pressed or tgt3pressed:
+				self.lockout = True
 				def f_gohome():
 					# print("hello, world!")
+					self.lockout = False
 					self.goHome = True
 				self.scheduledEvents.append((time.time() + GOHOME_DELAY, f_gohome))
 				self.scheduledEvents.append((time.time() + GOHOME_DELAY + DROP_DELAY, self.gripperDrop))
@@ -627,6 +659,8 @@ def main(args=None):
 			node.update()
 		except KeyboardInterrupt:
 			break	
+	node.lockout = True
+	node.update()
 	node.destroy_node()
 	rclpy.shutdown()
 
