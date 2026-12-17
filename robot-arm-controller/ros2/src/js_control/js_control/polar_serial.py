@@ -5,10 +5,43 @@ from std_srvs.srv import Trigger
 from xarm_msgs.srv import SetInt16, MoveVelocity, Call, SetDigitalIO
 from xarm_msgs.msg import RobotMsg
 import time
-import threading
+import logging
+from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
+import sys
 import math
 import serial
 import serial.tools.list_ports
+
+
+# Set to False to leave only ROS logging enabled.
+FILE_LOGGING_ENABLED = True
+DEBUG_CONSOLE = False  # Frequent motion and scheduled event details
+STATUS_INTERVAL_SECONDS = 300
+
+incident_log = logging.getLogger("js_control.incidents")
+incident_log.propagate = False
+
+
+def setup_logging():
+	if incident_log.handlers:
+		return
+	if not FILE_LOGGING_ENABLED:
+		incident_log.disabled = True
+		return
+	try:
+		directory = Path.home() / "roto-robot-arm" / "logs"
+		directory.mkdir(parents=True, exist_ok=True)
+		handler = TimedRotatingFileHandler(
+			directory / "controller.log", when="midnight", backupCount=30, encoding="utf-8"
+		)
+	except (OSError, RuntimeError) as exc:
+		incident_log.disabled = True
+		print(f"Controller file logging unavailable: {exc}", file=sys.stderr)
+		return
+	handler.setFormatter(logging.Formatter("%(asctime)s pid=%(process)d %(levelname)s %(message)s"))
+	incident_log.addHandler(handler)
+	incident_log.setLevel(logging.INFO)
 
 
 PITCH_DOWN = 0
@@ -139,6 +172,7 @@ class Service():
 		self.client = node.create_client(type, path)
 		self.future = None
 		self._kwargs = {}
+		self.last_failure = None
 	
 	def waitForService(self):
 		result = self.client.wait_for_service(timeout_sec=1.0)	
@@ -163,7 +197,16 @@ class Service():
 			yield True
 		while not self.future.done():
 			yield False
-		self.rx(self._kwargs, self.future.result())
+		result = self.future.result()
+		if result.ret:
+			# A failed velocity request can repeat on every joystick update.
+			if result.ret != self.last_failure:
+				message = f"{self.client_path} failed: ret={result.ret} {result.message}"
+				self.node.get_logger().error(message)
+				incident_log.error(message)
+		else:
+			self.rx(self._kwargs, result)
+		self.last_failure = result.ret
 		self.future = None
 		yield True
 
@@ -174,7 +217,7 @@ class CleanErrorService(Service):
 	def msg(self, kwargs):
 		return Call.Request()
 	def rx(self, kwargs, result):
-		self.node.get_logger().info("cleared error")
+		self.node.get_logger().info("clean_error returned OK")
 
 
 class SetModeService(Service):
@@ -228,6 +271,7 @@ class SetJointVelocityService(Service):
 
 class RobotState():
 	def __init__(self, node):
+		self.logger = node.get_logger()
 		self.sub = node.create_subscription(
 			RobotMsg,
 			'/ufactory/robot_states',
@@ -240,6 +284,14 @@ class RobotState():
 		self.ready = False
 	
 	def callback(self, msg):
+		if msg.err != self.error:
+			if msg.err:
+				message = f"Robot error {msg.err} pose={tuple(msg.pose)} angles={tuple(msg.angle)}"
+				self.logger.error(message)
+				incident_log.error(message)
+			else:
+				self.logger.info(f"Robot error {self.error} cleared")
+				incident_log.info("Robot error %s cleared", self.error)
 		self.error = msg.err
 		self.angles = msg.angle
 		x, y, z, roll, pitch, yaw = msg.pose	
@@ -388,7 +440,8 @@ class JsController(Node):
 		def slowNear(v, x, lim, sgn, scale=10):
 			diff = sgn * (lim - x) / scale 
 			diff = clamp(diff, -1, 1)
-			print(diff)
+			if DEBUG_CONSOLE:
+				print(diff)
 			return diff
 
 		def limitSlow(v, x, lim, scale=10):
@@ -561,6 +614,7 @@ class JsController(Node):
 		self.setGpio(pin=4, value=0)
 
 		# main loop
+		next_status = time.monotonic() + STATUS_INTERVAL_SECONDS
 		while True:
 			# print(
 			# 	self.robotState.dr, 
@@ -588,7 +642,10 @@ class JsController(Node):
 			self.tgt3 = tgt3
 	
 	
-			# print(linearr)
+			if time.monotonic() >= next_status:
+				incident_log.info("Running error=%s home=%s lockout=%s pending=%d",
+					self.robotState.error, self.goHome, self.lockout, len(self.scheduledEvents))
+				next_status = time.monotonic() + STATUS_INTERVAL_SECONDS
 
 			if self.robotState.z and self.targetPitch == 0 < 500:
 				self.gripperStart()
@@ -623,7 +680,8 @@ class JsController(Node):
 
 			for event in self.scheduledEvents:
 				ts, fn = event
-				print(ts, ts-time.time(), fn)
+				if DEBUG_CONSOLE:
+					print(ts, ts-time.time(), fn)
 				if time.time() > ts:
 					fn()
 			self.scheduledEvents = list(filter(lambda e: e[0] > time.time(), self.scheduledEvents))
@@ -640,7 +698,17 @@ class JsController(Node):
 	
 
 def main(args=None):
-	print("finding serial js...")
+	setup_logging()
+	incident_log.info("Controller starting")
+	try:
+		run_controller(args)
+	except Exception:
+		incident_log.exception("Controller failed")
+		raise
+	incident_log.info("Controller exited")
+
+
+def run_controller(args):
 	ports = serial.tools.list_ports.comports()
 	port = None
 	for p in ports:
@@ -648,9 +716,10 @@ def main(args=None):
 			port = p.device
 			break
 	if port == None:
-		print("not found!")
+		incident_log.error("Serial joystick not found")
+		print("Serial joystick not found", file=sys.stderr)
 		return
-	print("found!")
+	incident_log.info("Joystick port=%s", port)
 
 	rclpy.init(args=args)
 	node = JsController(port)
