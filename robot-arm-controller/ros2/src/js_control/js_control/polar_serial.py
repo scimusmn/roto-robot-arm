@@ -373,7 +373,8 @@ class JsController(Node):
 		self.running = True
 		self.rosUpdate = self.rosUpdateGen()
 
-		self.inputTimestamp = time.time()
+		# Start idle so the arm returns home until the first visitor input.
+		self.inputTimestamp = 0.0
 			
 		self.dtheta = 0
 		self.dr = 0
