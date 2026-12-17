@@ -2,7 +2,7 @@ import rclpy
 from rclpy.node import Node
 from control_msgs.msg import JointJog
 from std_srvs.srv import Trigger
-from xarm_msgs.srv import SetInt16, MoveVelocity, Call, SetDigitalIO
+from xarm_msgs.srv import SetInt16, SetInt16ById, MoveVelocity, Call, SetDigitalIO
 from xarm_msgs.msg import RobotMsg
 import time
 import logging
@@ -220,6 +220,13 @@ class CleanErrorService(Service):
 		self.node.get_logger().info("clean_error returned OK")
 
 
+class MotionEnableService(Service):
+	def __init__(self, node):
+		super().__init__(node, '/ufactory/motion_enable', SetInt16ById)
+	def msg(self, kwargs):
+		return SetInt16ById.Request(id=8, data=1)  # Enable all servos
+
+
 class SetModeService(Service):
 	def __init__(self, node):
 		super().__init__(node, '/ufactory/set_mode', SetInt16)
@@ -353,6 +360,7 @@ class JsController(Node):
 		# create service clients and subscribers
 		self.robotState = RobotState(self)
 		self.cleanError = CleanErrorService(self)
+		self.motionEnable = MotionEnableService(self)
 		self.setMode = SetModeService(self)
 		self.setState = SetStateService(self)
 		self.setGpio = SetTGPIODigitalService(self)
@@ -592,7 +600,7 @@ class JsController(Node):
 		yield
 		# wait for service clients to be ready
 		srvs = [ 
-			self.cleanError, 
+			self.cleanError, self.motionEnable,
 			self.setMode, self.setState, 
 			self.setGpio, self.setJointVelocity,
 		]
@@ -605,6 +613,13 @@ class JsController(Node):
 			self.get_logger().info("waiting for services...")
 			yield
 
+
+		# Enable all servos once at startup, before configuring velocity mode.
+		wait = self.motionEnable()
+		while not next(wait):
+			yield
+		if self.motionEnable.last_failure:
+			raise RuntimeError(f"motion_enable failed: ret={self.motionEnable.last_failure}")
 
 		# configure robot mode
 		wait = self.configureVelocityMode()
